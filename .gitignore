@@ -7,6 +7,7 @@ android/.idea/
 android/*.iml
 android/app/*.iml
 *.apk
+!releases/*.apk
 *.aab
 *.ap_
 *.dex

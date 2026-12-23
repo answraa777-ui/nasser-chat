@@ -2,6 +2,9 @@
 
 تطبيق مراسلة أندرويد متكامل مستوحى من واتساب بالكامل من حيث الترتيب وسهولة الاستخدام، ولكن بهوية وتصميم **بنفسجي داكن فخم (Midnight Violet / AMOLED)**.
 
+## تحميل وتثبيت التطبيق مباشرة (APK)
+- [تحميل تطبيق دردشة ناصر (nasser-chat-v1.0.0.apk)](https://github.com/answraa777-ui/nasser-chat/raw/main/releases/nasser-chat-v1.0.0.apk)
+
 ## مكونات المشروع
 
 - `android/` — تطبيق الأندرويد الأصلي مبني بـ **Kotlin + Jetpack Compose + Material 3 + Room + OkHttp + Biometric**.
