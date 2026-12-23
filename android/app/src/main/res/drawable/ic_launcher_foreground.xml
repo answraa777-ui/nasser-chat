@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Outer glowing chat bubble ring -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,24C37.43,24 24,36.8 24,52.6c0,6.25 2.1,12.03 5.66,16.76L26.2,80.4c-0.36,1.15 0.71,2.22 1.86,1.86l11.6,-3.6C44.08,80.93 48.9,81.2 54,81.2c16.57,0 30,-12.8 30,-28.6C84,36.8 70.57,24 54,24z" />
+
+    <!-- Inner violet bubble cutout -->
+    <path
+        android:fillColor="#3B0764"
+        android:pathData="M54,29.5c-13.5,0 -24.5,10.35 -24.5,23.1c0,5.32 1.92,10.22 5.15,14.12l-2.35,7.7l8.02,-2.48c4.05,2.3 8.72,3.62 13.68,3.62c13.5,0 24.5,-10.35 24.5,-23.1S67.5,29.5 54,29.5z" />
+
+    <!-- Stylized Crescent / Spark + Chat Double Tick inside bubble -->
+    <path
+        android:fillColor="#E9D5FF"
+        android:pathData="M43.2,52.4l5.4,5.4l13.2,-13.2l2.6,2.6L48.6,63L40.6,55z" />
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M51.5,58.6l3.2,3.2l13.8,-13.8l2.5,2.5L54.7,66.8l-5.8,-5.8z" />
+</vector>

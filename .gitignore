@@ -1,0 +1,21 @@
+# Android / Gradle build outputs
+android/.gradle/
+android/local.properties
+android/build/
+android/app/build/
+android/.idea/
+android/*.iml
+android/app/*.iml
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# Node.js server
+server/node_modules/
+server/data/
+server/.env
+
+# OS / Editor
+.DS_Store
+Thumbs.db
