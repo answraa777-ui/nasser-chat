@@ -23,12 +23,14 @@ import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.nasser.chat.data.local.CallType
 import com.nasser.chat.data.local.StatusEntity
+import com.nasser.chat.ui.components.AuroraBackground
 import com.nasser.chat.ui.components.PinLockDialog
 import com.nasser.chat.ui.components.StatusViewerDialog
 import com.nasser.chat.ui.screens.*
 import com.nasser.chat.ui.theme.LocalNasserColors
 import com.nasser.chat.ui.theme.NasserChatTheme
 import com.nasser.chat.ui.viewmodel.MainViewModel
+import com.nasser.chat.ui.viewmodel.StartupGate
 
 sealed class ScreenRoute {
     data object Home : ScreenRoute()
@@ -37,6 +39,8 @@ sealed class ScreenRoute {
     data object NewGroup : ScreenRoute()
     data object LockedChats : ScreenRoute()
     data object Settings : ScreenRoute()
+    /** Sign-in form, opened from Settings when the app is used without an account. */
+    data object Auth : ScreenRoute()
 }
 
 class MainActivity : FragmentActivity() {
@@ -57,6 +61,7 @@ class MainActivity : FragmentActivity() {
             val isVaultUnlocked by vm.isLockedVaultUnlocked.collectAsState()
             val activeCall by vm.activeCall.collectAsState()
             val incomingCall by vm.incomingCall.collectAsState()
+            val gate by vm.startupGate.collectAsState()
 
             var route by remember { mutableStateOf<ScreenRoute>(ScreenRoute.Home) }
             var selectedHomeTab by remember { mutableStateOf(HomeTab.CHATS) }
@@ -81,7 +86,24 @@ class MainActivity : FragmentActivity() {
             }
 
             NasserChatTheme(darkTheme = settings.darkMode) {
-                if (!isAppUnlocked && settings.appLockEnabled) {
+                if (gate == StartupGate.LOADING) {
+                    // Saved settings are still loading: show only the background so no screen flashes.
+                    AuroraBackground(modifier = Modifier.fillMaxSize())
+                } else if (gate == StartupGate.ONBOARDING || route == ScreenRoute.Auth) {
+                    AuthScreen(
+                        defaultServerUrl = settings.serverUrl,
+                        canGoBack = gate == StartupGate.READY,
+                        onBack = { route = ScreenRoute.Settings },
+                        onTestServer = { url -> vm.testServer(url) },
+                        onCheckUsername = { url, username -> vm.checkUsername(url, username) },
+                        onRegister = { url, phone, name, username, pin ->
+                            vm.registerAccount(url, phone, name, username, pin)
+                        },
+                        onLogin = { url, phone, pin -> vm.loginAccount(url, phone, pin) },
+                        onContinueLocally = { vm.continueLocally() },
+                        onSignedIn = { route = ScreenRoute.Home },
+                    )
+                } else if (!isAppUnlocked && settings.appLockEnabled) {
                     AppLockScreen(
                         settings = settings,
                         onUnlocked = { vm.unlockApp() },
@@ -185,7 +207,7 @@ class MainActivity : FragmentActivity() {
                                 NewChatScreen(
                                     settings = settings,
                                     existingChats = chats,
-                                    fetchRemoteUsers = { vm.fetchRemoteUsers() },
+                                    fetchRemoteUsers = { query -> vm.fetchRemoteUsers(query) },
                                     onBack = { route = ScreenRoute.Home },
                                     onOpenChat = { c ->
                                         vm.openChat(c.id)
@@ -239,8 +261,15 @@ class MainActivity : FragmentActivity() {
                                     settings = settings,
                                     isWsConnected = isWsConnected,
                                     onBack = { route = ScreenRoute.Home },
-                                    onUpdateProfile = { name, about, phone, color ->
-                                        vm.updateProfile(name, about, phone, color)
+                                    onUpdateProfile = { name, about, color ->
+                                        vm.updateProfile(name, about, color)
+                                    },
+                                    onChangeUsername = { username -> vm.changeUsername(username) },
+                                    onCheckUsername = { username -> vm.checkUsername(settings.serverUrl, username) },
+                                    onOpenAuth = { route = ScreenRoute.Auth },
+                                    onLogout = {
+                                        route = ScreenRoute.Home
+                                        vm.logout()
                                     },
                                     onToggleDarkMode = { vm.setDarkMode(it) },
                                     onChangeWallpaper = { vm.setWallpaperPreset(it) },
@@ -248,13 +277,11 @@ class MainActivity : FragmentActivity() {
                                     onUpdateAppLock = { en, pin, bio -> vm.setAppLock(en, pin, bio) },
                                     onUpdatePrivacy = { lastSeen, receipts -> vm.setPrivacy(lastSeen, receipts) },
                                     onToggleAutoReplies = { vm.setAutoSimulateReplies(it) },
-                                    onTestServer = { url -> vm.testServer(url) },
-                                    onConnectServer = { url, phone, name, about, color ->
-                                        vm.connectServer(url, phone, name, about, color)
-                                    },
-                                    onDisconnectServer = { vm.disconnectServer() },
                                 )
                             }
+
+                            // Shown by the sign-in branch above; listed so the when stays exhaustive.
+                            ScreenRoute.Auth -> Unit
                         }
 
                         // Active call screen overlay

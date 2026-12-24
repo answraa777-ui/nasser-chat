@@ -8,6 +8,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
@@ -627,29 +628,65 @@ class ChatRepository(
 
     suspend fun testServerHealth(url: String): Result<String> = api.checkHealth(url)
 
-    suspend fun connectToServer(
+    /** Creates an account on the server from a phone number, name, username and PIN, then signs in to it. */
+    suspend fun registerOnServer(
         url: String,
         phone: String,
         name: String,
-        about: String,
-        avatarColor: String,
-    ): Result<String> {
-        val res = api.register(url, phone, name, about, avatarColor)
-        return res.map { auth ->
-            prefs.updateProfile(auth.user.name, auth.user.about, auth.user.phone, auth.user.avatarColor)
-            prefs.setServerConfig(
-                enabled = true,
-                url = url,
-                token = auth.token,
-                userId = auth.user.id,
-            )
-            syncFromServer()
-            "تم الاتصال بنجاح كـ ${auth.user.name}"
+        username: String,
+        pin: String,
+    ): Result<Unit> {
+        val defaults = AppSettings()
+        return api.register(url, phone, name, username, pin, defaults.userAbout, defaults.userAvatarColor)
+            .mapCatching { auth -> finishServerAuth(url, auth) }
+    }
+
+    /** Signs in to an existing account with its phone number and PIN. */
+    suspend fun loginToServer(url: String, phone: String, pin: String): Result<Unit> =
+        api.login(url, phone, pin).mapCatching { auth -> finishServerAuth(url, auth) }
+
+    /** Keeps the session and profile on this device, then pulls the account's chats. */
+    private suspend fun finishServerAuth(url: String, auth: AuthResponse) {
+        prefs.updateProfile(auth.user.name, auth.user.about, auth.user.phone, auth.user.avatarColor)
+        prefs.setUsername(auth.user.username)
+        prefs.setServerConfig(
+            enabled = true,
+            url = url,
+            token = auth.token,
+            userId = auth.user.id,
+        )
+        syncFromServer()
+    }
+
+    /** Asks the server whether a username is valid and still free. */
+    suspend fun checkUsername(url: String, username: String): Result<UsernameCheck> =
+        api.checkUsername(url, username)
+
+    /** Changes this account's username on the server and keeps the local copy in step. */
+    suspend fun changeUsername(username: String): Result<String> {
+        val s = prefs.getSettings()
+        if (!s.isSignedIn) return Result.failure(IllegalStateException("سجّل الدخول أولاً"))
+        return api.updateProfile(
+            baseUrl = s.serverUrl,
+            token = s.authToken,
+            name = s.userName,
+            about = s.userAbout,
+            avatarColor = s.userAvatarColor,
+            hideLastSeen = s.hideLastSeen,
+            readReceiptsEnabled = s.readReceiptsEnabled,
+            username = username,
+        ).map { user ->
+            prefs.setUsername(user.username)
+            user.username
         }
     }
 
-    suspend fun disconnectServer() {
+    /** Signs out: forgets the session and clears the chats stored on this device. */
+    suspend fun logout() {
         prefs.clearAuth()
+        prefs.setUsername("")
+        prefs.setLocalModeChosen(false)
+        withContext(Dispatchers.IO) { db.clearAllTables() }
     }
 
     suspend fun syncFromServer() {
@@ -717,10 +754,12 @@ class ChatRepository(
         }
     }
 
-    suspend fun fetchRemoteUsers(): List<RemoteUser> {
+    /** Finds other accounts by @username, name or phone digits. An empty query finds nothing. */
+    suspend fun fetchRemoteUsers(query: String): List<RemoteUser> {
         val settings = prefs.getSettings()
-        if (!settings.serverEnabled || settings.authToken.isBlank()) return emptyList()
-        return api.fetchUsers(settings.serverUrl, settings.authToken).getOrDefault(emptyList())
+        val clean = query.trim()
+        if (!settings.isSignedIn || clean.isEmpty()) return emptyList()
+        return api.fetchUsers(settings.serverUrl, settings.authToken, clean).getOrDefault(emptyList())
     }
 
     suspend fun startRemoteChatWithUser(user: RemoteUser): String {

@@ -81,7 +81,6 @@ fun ChatsTab(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(colors.background)
     ) {
         // WhatsApp style search bar
         Box(
@@ -120,8 +119,8 @@ fun ChatsTab(
                 singleLine = true,
                 shape = RoundedCornerShape(26.dp),
                 colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = colors.surfaceCard,
-                    unfocusedContainerColor = colors.surfaceCard,
+                    focusedContainerColor = colors.surfaceCard.copy(alpha = 0.55f),
+                    unfocusedContainerColor = colors.surfaceCard.copy(alpha = 0.55f),
                     focusedBorderColor = colors.accent,
                     unfocusedBorderColor = Color.Transparent,
                     focusedTextColor = colors.textPrimary,

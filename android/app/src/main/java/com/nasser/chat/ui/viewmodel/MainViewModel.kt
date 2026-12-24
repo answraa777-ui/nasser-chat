@@ -8,6 +8,7 @@ import com.nasser.chat.NasserChatApp
 import com.nasser.chat.data.local.*
 import com.nasser.chat.data.remote.RemoteUser
 import com.nasser.chat.data.remote.ServerEvent
+import com.nasser.chat.data.remote.UsernameCheck
 import com.nasser.chat.media.AudioPlaybackState
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -29,6 +30,9 @@ data class ActiveCallSession(
     val isCameraOn: Boolean = true,
 )
 
+/** Which screen opens first: settings still loading, a new user who must sign in, or the app itself. */
+enum class StartupGate { LOADING, ONBOARDING, READY }
+
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as NasserChatApp
     private val repo = app.repository
@@ -41,6 +45,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         SharingStarted.Eagerly,
         AppSettings(),
     )
+
+    /** Shows the sign-in screen until the user has an account or has chosen to continue without one. */
+    val startupGate: StateFlow<StartupGate> = repo.settingsFlow
+        .map { s -> if (s.isSignedIn || s.localModeChosen) StartupGate.READY else StartupGate.ONBOARDING }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, StartupGate.LOADING)
 
     val chats: StateFlow<List<ChatEntity>> = repo.chatsFlow.stateIn(
         viewModelScope,
@@ -362,13 +371,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _activeCall.value = _activeCall.value?.let { it.copy(isCameraOn = !it.isCameraOn) }
     }
 
-    fun updateProfile(name: String, about: String, phone: String, avatarColor: String) {
+    /** The phone number and username belong to the account, so only the name, bio and color change here. */
+    fun updateProfile(name: String, about: String, avatarColor: String) {
         viewModelScope.launch {
-            prefs.updateProfile(name.trim(), about.trim(), phone.trim(), avatarColor)
+            val cleanName = name.trim()
+            val cleanAbout = about.trim()
             val s = prefs.getSettings()
-            if (s.serverEnabled && s.authToken.isNotBlank()) {
+            prefs.updateProfile(cleanName, cleanAbout, s.userPhone, avatarColor)
+            if (s.isSignedIn) {
                 app.apiClient.updateProfile(
-                    s.serverUrl, s.authToken, name, about, avatarColor,
+                    s.serverUrl, s.authToken, cleanName, cleanAbout, avatarColor,
                     s.hideLastSeen, s.readReceiptsEnabled
                 )
             }
@@ -410,14 +422,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     suspend fun testServer(url: String): Result<String> = repo.testServerHealth(url)
 
-    suspend fun connectServer(url: String, phone: String, name: String, about: String, color: String): Result<String> =
-        repo.connectToServer(url, phone, name, about, color)
+    /** Creates a new account on the server; on success the app opens signed in to it. */
+    suspend fun registerAccount(
+        url: String,
+        phone: String,
+        name: String,
+        username: String,
+        pin: String,
+    ): Result<Unit> = repo.registerOnServer(url, phone, name.trim(), username, pin)
 
-    fun disconnectServer() {
-        viewModelScope.launch { repo.disconnectServer() }
+    /** Signs in to an existing account with its phone number and PIN. */
+    suspend fun loginAccount(url: String, phone: String, pin: String): Result<Unit> =
+        repo.loginToServer(url, phone, pin)
+
+    suspend fun checkUsername(url: String, username: String): Result<UsernameCheck> =
+        repo.checkUsername(url, username)
+
+    /** Changes the signed-in account's username; returns the username the server saved. */
+    suspend fun changeUsername(username: String): Result<String> = repo.changeUsername(username)
+
+    /** Skips the account screen and uses the app without an account. */
+    fun continueLocally() {
+        viewModelScope.launch { prefs.setLocalModeChosen(true) }
     }
 
-    suspend fun fetchRemoteUsers(): List<RemoteUser> = repo.fetchRemoteUsers()
+    fun logout() {
+        viewModelScope.launch { repo.logout() }
+    }
+
+    suspend fun fetchRemoteUsers(query: String): List<RemoteUser> = repo.fetchRemoteUsers(query)
 
     fun startRemoteChat(user: RemoteUser, onReady: (String) -> Unit) {
         viewModelScope.launch {

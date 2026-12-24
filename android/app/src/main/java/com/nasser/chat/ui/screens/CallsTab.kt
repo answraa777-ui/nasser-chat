@@ -35,8 +35,7 @@ fun CallsTab(
 
     LazyColumn(
         modifier = Modifier
-            .fillMaxSize()
-            .background(colors.background),
+            .fillMaxSize(),
         contentPadding = PaddingValues(bottom = 96.dp),
     ) {
         if (favoriteContacts.isNotEmpty()) {

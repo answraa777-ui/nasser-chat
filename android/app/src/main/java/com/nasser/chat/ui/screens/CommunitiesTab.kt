@@ -33,8 +33,7 @@ fun CommunitiesTab(
 
     LazyColumn(
         modifier = Modifier
-            .fillMaxSize()
-            .background(colors.background),
+            .fillMaxSize(),
         contentPadding = PaddingValues(bottom = 96.dp),
     ) {
         item(key = "new_community") {

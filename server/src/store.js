@@ -2,6 +2,27 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { v4 as uuidv4 } from 'uuid';
+import {
+  ApiError,
+  normalizeName,
+  normalizePhone,
+  normalizePin,
+  normalizeSearchText,
+  normalizeUsername,
+} from './validation.js';
+
+// Returns the normalized phone if the query is a complete number, otherwise null.
+// A number without "+" is treated as international, e.g. 218922222222.
+function completePhoneQuery(q) {
+  const digits = q.replace(/[\s\-().]/g, '');
+  if (!/^\+?\d{7,}$/.test(digits) && !/^00\d{7,}$/.test(digits)) return null;
+  const candidate = digits.startsWith('+') || digits.startsWith('00') ? digits : `+${digits}`;
+  try {
+    return normalizePhone(candidate);
+  } catch {
+    return null;
+  }
+}
 
 const DEFAULT_AVATAR_COLORS = [
   '#7C3AED',
@@ -13,6 +34,32 @@ const DEFAULT_AVATAR_COLORS = [
   '#F59E0B',
 ];
 
+// Wrong PIN guesses per phone number before login is paused for a while.
+const MAX_FAILED_LOGINS = 5;
+const LOGIN_LOCK_MS = 10 * 60 * 1000;
+const SEARCH_RESULT_LIMIT = 30;
+
+// Accounts created before usernames existed get one derived from their phone number,
+// and their phone number is brought to the canonical +country format.
+function migrateLegacyUsers(users) {
+  const taken = new Set(users.map((u) => u.username).filter(Boolean));
+  for (const user of users) {
+    try {
+      user.phone = normalizePhone(user.phone);
+    } catch {
+      // Keep the stored value; it simply will not match new lookups
+    }
+    if (user.username) continue;
+    const digits = String(user.phone || '').replace(/\D/g, '');
+    const base = `user${digits.slice(-8) || crypto.randomBytes(4).toString('hex')}`;
+    let candidate = base;
+    let n = 1;
+    while (taken.has(candidate)) candidate = `${base}_${n++}`;
+    user.username = candidate;
+    taken.add(candidate);
+  }
+}
+
 export class ChatStore {
   constructor(dataDir) {
     this.dataDir = dataDir;
@@ -23,26 +70,11 @@ export class ChatStore {
     this.state = this._load();
     this._saveTimer = null;
     this._closed = false;
+    this.loginAttempts = new Map(); // phone -> { failures, lockedUntil }
   }
 
   _load() {
-    if (fs.existsSync(this.dataFile)) {
-      try {
-        const raw = fs.readFileSync(this.dataFile, 'utf8');
-        const parsed = JSON.parse(raw);
-        return {
-          users: parsed.users || [],
-          tokens: parsed.tokens || {},
-          chats: parsed.chats || [],
-          messages: parsed.messages || [],
-          statuses: parsed.statuses || [],
-          calls: parsed.calls || [],
-        };
-      } catch {
-        // Fallback to fresh store if file is corrupt
-      }
-    }
-    return {
+    const empty = {
       users: [],
       tokens: {},
       chats: [],
@@ -50,6 +82,23 @@ export class ChatStore {
       statuses: [],
       calls: [],
     };
+    if (!fs.existsSync(this.dataFile)) return empty;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.dataFile, 'utf8'));
+      const users = parsed.users || [];
+      migrateLegacyUsers(users);
+      return {
+        users,
+        tokens: parsed.tokens || {},
+        chats: parsed.chats || [],
+        messages: parsed.messages || [],
+        statuses: parsed.statuses || [],
+        calls: parsed.calls || [],
+      };
+    } catch {
+      // Fall back to a fresh store if the file is corrupt
+      return empty;
+    }
   }
 
   saveNow() {
@@ -80,9 +129,47 @@ export class ChatStore {
     }
   }
 
+  // PINs are stored as salted scrypt hashes.
   _hashPin(pin) {
-    if (!pin) return null;
-    return crypto.createHash('sha256').update(String(pin)).digest('hex');
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hash = crypto.scryptSync(String(pin), salt, 32).toString('hex');
+    return `scrypt$${salt}$${hash}`;
+  }
+
+  _verifyPin(pin, stored) {
+    if (!stored) return true; // legacy accounts created without a PIN
+    const given = String(pin ?? '');
+    if (stored.startsWith('scrypt$')) {
+      const [, salt, hash] = stored.split('$');
+      const candidate = crypto.scryptSync(given, salt, 32);
+      const expected = Buffer.from(hash, 'hex');
+      return candidate.length === expected.length && crypto.timingSafeEqual(candidate, expected);
+    }
+    // Older accounts stored an unsalted SHA-256 hash
+    return crypto.createHash('sha256').update(given).digest('hex') === stored;
+  }
+
+  _issueToken(userId) {
+    const token = uuidv4();
+    this.state.tokens[token] = userId;
+    return token;
+  }
+
+  _assertNotLocked(phone) {
+    const entry = this.loginAttempts.get(phone);
+    if (entry && entry.lockedUntil > Date.now()) {
+      throw new ApiError('محاولات خاطئة كثيرة. حاول مرة أخرى بعد بضع دقائق', 429, 'TOO_MANY_ATTEMPTS');
+    }
+  }
+
+  _recordFailedLogin(phone) {
+    const entry = this.loginAttempts.get(phone) || { failures: 0, lockedUntil: 0 };
+    entry.failures += 1;
+    if (entry.failures >= MAX_FAILED_LOGINS) {
+      entry.failures = 0;
+      entry.lockedUntil = Date.now() + LOGIN_LOCK_MS;
+    }
+    this.loginAttempts.set(phone, entry);
   }
 
   sanitizeUser(user, { isSelf = false } = {}) {
@@ -91,6 +178,7 @@ export class ChatStore {
     return {
       id: user.id,
       phone: user.phone,
+      username: user.username || null,
       name: user.name,
       about: user.about || 'متاح على دردشة ناصر',
       avatarColor: user.avatarColor || '#7C3AED',
@@ -102,57 +190,55 @@ export class ChatStore {
     };
   }
 
-  registerUser({ phone, name, about, avatarColor, pin }) {
-    const cleanPhone = String(phone || '').trim();
-    const cleanName = String(name || '').trim();
-    if (!cleanPhone || !cleanName) {
-      throw new Error('رقم الهاتف والاسم مطلوبان');
+  registerUser(payload = {}) {
+    const cleanPhone = normalizePhone(payload.phone);
+    const cleanName = normalizeName(payload.name);
+    const cleanUsername = normalizeUsername(payload.username);
+    const cleanPin = normalizePin(payload.pin);
+
+    if (this.findUserByPhone(cleanPhone)) {
+      throw new ApiError('هذا الرقم مسجل بالفعل. سجّل الدخول بدلاً من إنشاء حساب جديد', 409, 'PHONE_TAKEN');
+    }
+    if (this.findUserByUsername(cleanUsername)) {
+      throw new ApiError('اسم المستخدم هذا مستخدم بالفعل، جرّب اسماً آخر', 409, 'USERNAME_TAKEN');
     }
 
-    let user = this.state.users.find((u) => u.phone === cleanPhone);
-    if (user) {
-      user.name = cleanName;
-      if (about !== undefined) user.about = String(about).trim() || user.about;
-      if (avatarColor) user.avatarColor = avatarColor;
-      if (pin) user.pinHash = this._hashPin(pin);
-      user.lastSeen = Date.now();
-    } else {
-      user = {
-        id: uuidv4(),
-        phone: cleanPhone,
-        name: cleanName,
-        about: String(about || 'متاح على دردشة ناصر').trim(),
-        avatarColor:
-          avatarColor ||
-          DEFAULT_AVATAR_COLORS[this.state.users.length % DEFAULT_AVATAR_COLORS.length],
-        avatarUrl: null,
-        pinHash: this._hashPin(pin),
-        hideLastSeen: 'everyone',
-        readReceiptsEnabled: true,
-        lastSeen: Date.now(),
-        createdAt: Date.now(),
-      };
-      this.state.users.push(user);
-    }
-
-    const token = uuidv4();
-    this.state.tokens[token] = user.id;
+    const user = {
+      id: uuidv4(),
+      phone: cleanPhone,
+      username: cleanUsername,
+      name: cleanName,
+      about: String(payload.about || 'متاح على دردشة ناصر').trim(),
+      avatarColor:
+        payload.avatarColor ||
+        DEFAULT_AVATAR_COLORS[this.state.users.length % DEFAULT_AVATAR_COLORS.length],
+      avatarUrl: null,
+      pinHash: this._hashPin(cleanPin),
+      hideLastSeen: 'everyone',
+      readReceiptsEnabled: true,
+      lastSeen: Date.now(),
+      createdAt: Date.now(),
+    };
+    this.state.users.push(user);
+    const token = this._issueToken(user.id);
     this.scheduleSave();
     return { token, user: this.sanitizeUser(user, { isSelf: true }) };
   }
 
-  loginUser({ phone, pin }) {
-    const cleanPhone = String(phone || '').trim();
-    const user = this.state.users.find((u) => u.phone === cleanPhone);
-    if (!user) {
-      return null;
+  // Returns null when no account has this phone number.
+  loginUser(payload = {}) {
+    const cleanPhone = normalizePhone(payload.phone);
+    const user = this.findUserByPhone(cleanPhone);
+    if (!user) return null;
+
+    this._assertNotLocked(cleanPhone);
+    if (!this._verifyPin(payload.pin, user.pinHash)) {
+      this._recordFailedLogin(cleanPhone);
+      throw new ApiError('رمز الدخول غير صحيح', 401, 'WRONG_PIN');
     }
-    if (user.pinHash && this._hashPin(pin) !== user.pinHash) {
-      return { error: 'رمز التحقق غير صحيح' };
-    }
+    this.loginAttempts.delete(cleanPhone);
     user.lastSeen = Date.now();
-    const token = uuidv4();
-    this.state.tokens[token] = user.id;
+    const token = this._issueToken(user.id);
     this.scheduleSave();
     return { token, user: this.sanitizeUser(user, { isSelf: true }) };
   }
@@ -168,11 +254,41 @@ export class ChatStore {
     return this.state.users.find((u) => u.id === userId) || null;
   }
 
-  updateUser(userId, patch) {
+  findUserByPhone(phone) {
+    return this.state.users.find((u) => u.phone === phone) || null;
+  }
+
+  findUserByUsername(username) {
+    return this.state.users.find((u) => u.username === username) || null;
+  }
+
+  // Answers the sign-up screen: never throws, always says why a name cannot be used.
+  checkUsername(raw, exceptUserId = null) {
+    try {
+      const username = normalizeUsername(raw);
+      const holder = this.findUserByUsername(username);
+      if (holder && holder.id !== exceptUserId) {
+        return { available: false, username, reason: 'اسم المستخدم مستخدم بالفعل' };
+      }
+      return { available: true, username, reason: '' };
+    } catch (err) {
+      return { available: false, username: '', reason: err.message };
+    }
+  }
+
+  updateUser(userId, patch = {}) {
     const user = this.getUserById(userId);
     if (!user) return null;
     if (patch.name !== undefined && String(patch.name).trim()) {
-      user.name = String(patch.name).trim();
+      user.name = normalizeName(patch.name);
+    }
+    if (patch.username !== undefined) {
+      const nextUsername = normalizeUsername(patch.username);
+      const holder = this.findUserByUsername(nextUsername);
+      if (holder && holder.id !== userId) {
+        throw new ApiError('اسم المستخدم هذا مستخدم بالفعل، جرّب اسماً آخر', 409, 'USERNAME_TAKEN');
+      }
+      user.username = nextUsername;
     }
     if (patch.about !== undefined) {
       user.about = String(patch.about).trim();
@@ -193,26 +309,33 @@ export class ChatStore {
     return this.sanitizeUser(user, { isSelf: true });
   }
 
+  // Search by username, display name or phone. An empty query returns nothing,
+  // so the full list of accounts is never handed out.
   listUsers(excludeUserId, query = '') {
-    const q = String(query || '').trim().toLowerCase();
+    const q = normalizeSearchText(query);
+    if (!q) return [];
+    // Phone numbers match only as a complete number, so a partial number
+    // cannot be used to list other people's numbers.
+    const phone = completePhoneQuery(q);
     return this.state.users
       .filter((u) => u.id !== excludeUserId)
       .filter(
         (u) =>
-          !q ||
+          (u.username || '').includes(q) ||
           u.name.toLowerCase().includes(q) ||
-          u.phone.toLowerCase().includes(q)
+          (phone !== null && u.phone === phone)
       )
+      .slice(0, SEARCH_RESULT_LIMIT)
       .map((u) => this.sanitizeUser(u));
   }
 
   getOrCreateDirectChat(userId, targetUserId) {
     if (userId === targetUserId) {
-      throw new Error('لا يمكن إنشاء محادثة مع نفسك بهذه الطريقة');
+      throw new ApiError('لا يمكن إنشاء محادثة مع نفسك', 400, 'SELF_CHAT');
     }
     const target = this.getUserById(targetUserId);
     if (!target) {
-      throw new Error('المستخدم غير موجود');
+      throw new ApiError('المستخدم غير موجود', 404, 'NOT_FOUND');
     }
     let chat = this.state.chats.find(
       (c) =>
@@ -299,6 +422,7 @@ export class ChatStore {
       isGroup: chat.isGroup,
       name: chat.isGroup ? chat.name : otherUser?.name || 'مستخدم',
       phone: otherUser?.phone || null,
+      username: otherUser?.username || null,
       about: otherUser?.about || `${participants.length} مشاركين`,
       avatarColor: chat.isGroup
         ? chat.avatarColor

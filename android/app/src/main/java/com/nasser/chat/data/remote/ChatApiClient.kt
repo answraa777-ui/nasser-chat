@@ -8,6 +8,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -21,11 +22,19 @@ data class RemoteUser(
     val avatarColor: String,
     val online: Boolean,
     val lastSeen: Long?,
+    val username: String = "",
 )
 
 data class AuthResponse(
     val token: String,
     val user: RemoteUser,
+)
+
+/** Answer from the server to "is this username free?" */
+data class UsernameCheck(
+    val available: Boolean,
+    val username: String,
+    val reason: String,
 )
 
 data class RemoteMessage(
@@ -96,10 +105,13 @@ class ChatApiClient {
         }
     }
 
+    /** Creates a new account. Fails with the server's message, e.g. when the phone or username is taken. */
     suspend fun register(
         baseUrl: String,
         phone: String,
         name: String,
+        username: String,
+        pin: String,
         about: String,
         avatarColor: String,
     ): Result<AuthResponse> = withContext(Dispatchers.IO) {
@@ -108,6 +120,8 @@ class ChatApiClient {
             val payload = JSONObject().apply {
                 put("phone", phone)
                 put("name", name)
+                put("username", username)
+                put("pin", pin)
                 put("about", about)
                 put("avatarColor", avatarColor)
             }
@@ -115,17 +129,48 @@ class ChatApiClient {
                 .url("$clean/api/auth/register")
                 .post(payload.toString().toRequestBody(jsonMediaType))
                 .build()
-            client.newCall(req).execute().use { resp ->
-                val body = resp.body?.string().orEmpty()
-                val json = JSONObject(body)
-                if (!resp.isSuccessful) error(json.optString("error", "فشل التسجيل"))
-                AuthResponse(
-                    token = json.getString("token"),
-                    user = parseUser(json.getJSONObject("user")),
-                )
-            }
+            client.newCall(req).execute().use { resp -> parseAuthResponse(resp, "فشل إنشاء الحساب") }
         }
     }
+
+    /** Signs in to an existing account with its phone number and PIN. */
+    suspend fun login(baseUrl: String, phone: String, pin: String): Result<AuthResponse> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val clean = baseUrl.trim().removeSuffix("/")
+                val payload = JSONObject().apply {
+                    put("phone", phone)
+                    put("pin", pin)
+                }
+                val req = Request.Builder()
+                    .url("$clean/api/auth/login")
+                    .post(payload.toString().toRequestBody(jsonMediaType))
+                    .build()
+                client.newCall(req).execute().use { resp -> parseAuthResponse(resp, "فشل تسجيل الدخول") }
+            }
+        }
+
+    /** Asks the server whether a username is valid and still free. */
+    suspend fun checkUsername(baseUrl: String, username: String): Result<UsernameCheck> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val clean = baseUrl.trim().removeSuffix("/")
+                val encoded = java.net.URLEncoder.encode(username, "UTF-8")
+                val req = Request.Builder()
+                    .url("$clean/api/auth/check-username?username=$encoded")
+                    .get()
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    val json = parseJsonOrEmpty(resp.body?.string().orEmpty())
+                    if (!resp.isSuccessful) error(json.optString("error", "تعذر التحقق من اسم المستخدم"))
+                    UsernameCheck(
+                        available = json.optBoolean("available", false),
+                        username = json.optString("username", ""),
+                        reason = json.optString("reason", ""),
+                    )
+                }
+            }
+        }
 
     suspend fun updateProfile(
         baseUrl: String,
@@ -135,6 +180,7 @@ class ChatApiClient {
         avatarColor: String,
         hideLastSeen: String,
         readReceiptsEnabled: Boolean,
+        username: String? = null,
     ): Result<RemoteUser> = withContext(Dispatchers.IO) {
         runCatching {
             val clean = baseUrl.trim().removeSuffix("/")
@@ -144,6 +190,7 @@ class ChatApiClient {
                 put("avatarColor", avatarColor)
                 put("hideLastSeen", hideLastSeen)
                 put("readReceiptsEnabled", readReceiptsEnabled)
+                if (username != null) put("username", username)
             }
             val req = Request.Builder()
                 .url("$clean/api/users/me")
@@ -203,12 +250,14 @@ class ChatApiClient {
         selfUserId: String,
         targetUserId: String? = null,
         phone: String? = null,
+        username: String? = null,
     ): Result<RemoteChat> = withContext(Dispatchers.IO) {
         runCatching {
             val clean = baseUrl.trim().removeSuffix("/")
             val payload = JSONObject().apply {
                 if (targetUserId != null) put("userId", targetUserId)
                 if (phone != null) put("phone", phone)
+                if (username != null) put("username", username)
             }
             val req = Request.Builder()
                 .url("$clean/api/chats/direct")
@@ -350,6 +399,20 @@ class ChatApiClient {
         }
     }
 
+    /** Reads the reply to register or login: the token and the account, or the server's own error message. */
+    private fun parseAuthResponse(resp: Response, fallbackError: String): AuthResponse {
+        val json = parseJsonOrEmpty(resp.body?.string().orEmpty())
+        if (!resp.isSuccessful) error(json.optString("error", fallbackError))
+        val token = json.optString("token", "")
+        val user = json.optJSONObject("user") ?: error(fallbackError)
+        if (token.isBlank()) error(fallbackError)
+        return AuthResponse(token = token, user = parseUser(user))
+    }
+
+    /** Parses a JSON body; an unreadable body becomes an empty object so the caller can fall back to its own message. */
+    private fun parseJsonOrEmpty(body: String): JSONObject =
+        runCatching { JSONObject(body) }.getOrElse { JSONObject() }
+
     companion object {
         fun parseUser(obj: JSONObject): RemoteUser = RemoteUser(
             id = obj.getString("id"),
@@ -359,6 +422,7 @@ class ChatApiClient {
             avatarColor = obj.optString("avatarColor", "#7C3AED"),
             online = obj.optBoolean("online", false),
             lastSeen = if (obj.isNull("lastSeen")) null else obj.optLong("lastSeen"),
+            username = obj.optString("username", ""),
         )
 
         fun parseMessage(obj: JSONObject): RemoteMessage {

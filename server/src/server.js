@@ -6,6 +6,7 @@ import multer from 'multer';
 import { v4 as uuidv4 } from 'uuid';
 import { WebSocketServer } from 'ws';
 import { ChatStore } from './store.js';
+import { ApiError, normalizePhone, normalizeUsername, sendError } from './validation.js';
 
 export function createChatServer({ dataDir }) {
   const store = new ChatStore(dataDir);
@@ -94,24 +95,31 @@ export function createChatServer({ dataDir }) {
 
   app.post('/api/auth/register', (req, res) => {
     try {
-      const { phone, name, about, avatarColor, pin } = req.body || {};
-      const result = store.registerUser({ phone, name, about, avatarColor, pin });
+      const result = store.registerUser(req.body || {});
       res.status(201).json(result);
     } catch (err) {
-      res.status(400).json({ error: err.message });
+      sendError(res, err);
     }
   });
 
   app.post('/api/auth/login', (req, res) => {
-    const { phone, pin } = req.body || {};
-    const result = store.loginUser({ phone, pin });
-    if (!result) {
-      return res.status(404).json({ error: 'الحساب غير موجود' });
+    try {
+      const result = store.loginUser(req.body || {});
+      if (!result) {
+        return res.status(404).json({
+          error: 'لا يوجد حساب بهذا الرقم. أنشئ حساباً جديداً أولاً',
+          code: 'NOT_FOUND',
+        });
+      }
+      res.json(result);
+    } catch (err) {
+      sendError(res, err);
     }
-    if (result.error) {
-      return res.status(403).json({ error: result.error });
-    }
-    res.json(result);
+  });
+
+  // Public: the sign-up and settings screens ask before the user saves a username.
+  app.get('/api/auth/check-username', (req, res) => {
+    res.json(store.checkUsername(req.query.username));
   });
 
   app.get('/api/users', requireAuth, (req, res) => {
@@ -127,8 +135,12 @@ export function createChatServer({ dataDir }) {
   });
 
   app.put('/api/users/me', requireAuth, (req, res) => {
-    const updated = store.updateUser(req.user.id, req.body || {});
-    res.json({ user: updated });
+    try {
+      const updated = store.updateUser(req.user.id, req.body || {});
+      res.json({ user: updated });
+    } catch (err) {
+      sendError(res, err);
+    }
   });
 
   app.get('/api/chats', requireAuth, (req, res) => {
@@ -144,18 +156,25 @@ export function createChatServer({ dataDir }) {
     res.json({ chats });
   });
 
+  // Start a chat with someone by user id, @username or phone number.
   app.post('/api/chats/direct', requireAuth, (req, res) => {
     try {
-      const { userId, phone } = req.body || {};
-      let targetId = userId;
-      if (!targetId && phone) {
-        const found = store.state.users.find((u) => u.phone === String(phone).trim());
-        targetId = found?.id;
+      const { userId, username, phone } = req.body || {};
+      let target = null;
+      if (userId) {
+        target = store.getUserById(String(userId));
+      } else if (username) {
+        target = store.findUserByUsername(normalizeUsername(username));
+      } else if (phone) {
+        target = store.findUserByPhone(normalizePhone(phone));
       }
-      const chat = store.getOrCreateDirectChat(req.user.id, targetId);
+      if (!target) {
+        throw new ApiError('المستخدم غير موجود', 404, 'NOT_FOUND');
+      }
+      const chat = store.getOrCreateDirectChat(req.user.id, target.id);
       res.status(201).json({ chat });
     } catch (err) {
-      res.status(400).json({ error: err.message });
+      sendError(res, err);
     }
   });
 

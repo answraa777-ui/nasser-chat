@@ -25,6 +25,14 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Forward
@@ -69,6 +77,26 @@ import kotlin.math.roundToInt
 
 private val QuickReactions = listOf("👍", "❤️", "😂", "😮", "😢", "🙏")
 
+// Insert text at the caret, replacing any selected text.
+private fun TextFieldValue.insertAtCursor(insert: String): TextFieldValue {
+    val start = selection.min
+    val end = selection.max
+    val newText = text.substring(0, start) + insert + text.substring(end)
+    return TextFieldValue(text = newText, selection = TextRange(start + insert.length))
+}
+
+// Delete the selected text, or the character (code point) before the caret.
+private fun TextFieldValue.deleteBeforeCursor(): TextFieldValue {
+    val start = selection.min
+    val end = selection.max
+    if (start != end) {
+        return TextFieldValue(text = text.removeRange(start, end), selection = TextRange(start))
+    }
+    if (start == 0) return this
+    val previous = Character.offsetByCodePoints(text, start, -1)
+    return TextFieldValue(text = text.removeRange(previous, start), selection = TextRange(previous))
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatScreen(
@@ -100,8 +128,12 @@ fun ChatScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
+    val density = LocalDensity.current
+    val focusRequester = remember { FocusRequester() }
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
 
-    var inputText by remember { mutableStateOf("") }
+    var inputValue by remember { mutableStateOf(TextFieldValue()) }
     var replyingTo by remember { mutableStateOf<MessageEntity?>(null) }
     var showEmojiPicker by remember { mutableStateOf(false) }
     var showAttachSheet by remember { mutableStateOf(false) }
@@ -202,13 +234,23 @@ fun ChatScreen(
         }
     }
 
-    // Typing indicator signal
-    LaunchedEffect(inputText) {
-        if (inputText.isNotEmpty()) {
+    // Typing indicator: announce typing while the text changes, and stop 2s after the last change.
+    LaunchedEffect(inputValue.text) {
+        if (inputValue.text.isNotEmpty()) {
             onTypingChange(true)
-            delay(1500)
-        } else {
-            onTypingChange(false)
+            delay(2000)
+        }
+        onTypingChange(false)
+    }
+    DisposableEffect(Unit) {
+        onDispose { onTypingChange(false) }
+    }
+
+    // Keep the newest message in view when the keyboard opens.
+    val imeVisible = WindowInsets.ime.getBottom(density) > 0
+    LaunchedEffect(imeVisible) {
+        if (imeVisible && messages.isNotEmpty()) {
+            listState.animateScrollToItem(messages.lastIndex)
         }
     }
 
@@ -234,11 +276,15 @@ fun ChatScreen(
     }
 
     Scaffold(
-        containerColor = colors.background,
+        containerColor = Color.Transparent,
+        // The bottom composer handles the keyboard and nav bar itself, so the
+        // Scaffold must not add its own bottom inset.
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             if (isSearching) {
                 TopAppBar(
-                    colors = TopAppBarDefaults.topAppBarColors(containerColor = colors.topBar),
+                    modifier = Modifier.glassHeader(colors),
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
                     navigationIcon = {
                         IconButton(onClick = {
                             isSearching = false
@@ -290,8 +336,9 @@ fun ChatScreen(
                 )
             } else {
                 TopAppBar(
+                    modifier = Modifier.glassHeader(colors),
                     colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = colors.topBar,
+                        containerColor = Color.Transparent,
                         titleContentColor = colors.topBarContent,
                     ),
                     navigationIcon = {
@@ -423,14 +470,19 @@ fun ChatScreen(
             }
         },
     ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-        ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            // The wallpaper fills the whole screen, behind the glass top bar.
             WhatsAppWallpaperBackground(presetId = settings.wallpaperPreset)
 
-            Column(modifier = Modifier.fillMaxSize()) {
+            // The column is padded by the top bar at the top, and at the bottom by
+            // the keyboard (IME) or the navigation bar, whichever is taller. This
+            // lifts the reply banner, composer and emoji panel above the keyboard.
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+                    .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars)),
+            ) {
                 // Messages list
                 LazyColumn(
                     state = listState,
@@ -487,7 +539,7 @@ fun ChatScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(colors.topBar)
+                                .glassHeader(colors)
                                 .padding(horizontal = 12.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -547,20 +599,30 @@ fun ChatScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .navigationBarsPadding()
                             .padding(horizontal = 8.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.Bottom,
                     ) {
                         Row(
                             modifier = Modifier
                                 .weight(1f)
-                                .clip(RoundedCornerShape(26.dp))
-                                .background(colors.surfaceCard)
+                                .glassSurface(isDark = colors.isDark, shape = RoundedCornerShape(26.dp))
                                 .padding(horizontal = 6.dp, vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             IconButton(
-                                onClick = { showEmojiPicker = !showEmojiPicker },
+                                onClick = {
+                                    if (showEmojiPicker) {
+                                        // Back to typing: hide the panel and bring the keyboard up.
+                                        showEmojiPicker = false
+                                        focusRequester.requestFocus()
+                                        keyboardController?.show()
+                                    } else {
+                                        // Show the panel: close the keyboard first.
+                                        showEmojiPicker = true
+                                        focusManager.clearFocus()
+                                        keyboardController?.hide()
+                                    }
+                                },
                                 modifier = Modifier.size(38.dp),
                             ) {
                                 Icon(
@@ -571,8 +633,8 @@ fun ChatScreen(
                             }
 
                             BasicTextField(
-                                value = inputText,
-                                onValueChange = { inputText = it },
+                                value = inputValue,
+                                onValueChange = { inputValue = it },
                                 textStyle = TextStyle(
                                     color = colors.textPrimary,
                                     fontSize = 16.sp,
@@ -584,7 +646,7 @@ fun ChatScreen(
                                         modifier = Modifier.padding(vertical = 8.dp),
                                         contentAlignment = Alignment.CenterStart,
                                     ) {
-                                        if (inputText.isEmpty()) {
+                                        if (inputValue.text.isEmpty()) {
                                             Text(
                                                 text = "مراسلة",
                                                 color = colors.textMuted,
@@ -594,7 +656,10 @@ fun ChatScreen(
                                         inner()
                                     }
                                 },
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .focusRequester(focusRequester)
+                                    .onFocusChanged { if (it.isFocused) showEmojiPicker = false },
                             )
 
                             IconButton(
@@ -608,7 +673,7 @@ fun ChatScreen(
                                 )
                             }
 
-                            if (inputText.isEmpty()) {
+                            if (inputValue.text.isEmpty()) {
                                 IconButton(
                                     onClick = { openCamera() },
                                     modifier = Modifier.size(38.dp),
@@ -630,9 +695,9 @@ fun ChatScreen(
                                 .clip(CircleShape)
                                 .background(colors.accent)
                                 .clickable {
-                                    if (inputText.isNotBlank()) {
-                                        onSendText(inputText, replyingTo)
-                                        inputText = ""
+                                    if (inputValue.text.isNotBlank()) {
+                                        onSendText(inputValue.text, replyingTo)
+                                        inputValue = TextFieldValue()
                                         replyingTo = null
                                         onTypingChange(false)
                                     } else {
@@ -650,8 +715,8 @@ fun ChatScreen(
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
-                                imageVector = if (inputText.isNotBlank()) Icons.AutoMirrored.Rounded.Send else Icons.Rounded.Mic,
-                                contentDescription = if (inputText.isNotBlank()) "إرسال" else "تسجيل صوتي",
+                                imageVector = if (inputValue.text.isNotBlank()) Icons.AutoMirrored.Rounded.Send else Icons.Rounded.Mic,
+                                contentDescription = if (inputValue.text.isNotBlank()) "إرسال" else "تسجيل صوتي",
                                 tint = Color.White,
                                 modifier = Modifier.size(22.dp),
                             )
@@ -661,17 +726,8 @@ fun ChatScreen(
 
                 AnimatedVisibility(visible = showEmojiPicker && !isRecording) {
                     WhatsAppEmojiPicker(
-                        onEmojiClick = { emoji -> inputText += emoji },
-                        onBackspaceClick = {
-                            if (inputText.isNotEmpty()) {
-                                val lastBreak = Character.offsetByCodePoints(
-                                    inputText,
-                                    inputText.length,
-                                    -1
-                                )
-                                inputText = inputText.substring(0, lastBreak)
-                            }
-                        },
+                        onEmojiClick = { emoji -> inputValue = inputValue.insertAtCursor(emoji) },
+                        onBackspaceClick = { inputValue = inputValue.deleteBeforeCursor() },
                     )
                 }
             }
@@ -1054,8 +1110,7 @@ private fun VoiceRecordingBar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .navigationBarsPadding()
-            .background(colors.topBar)
+            .glassHeader(colors)
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {

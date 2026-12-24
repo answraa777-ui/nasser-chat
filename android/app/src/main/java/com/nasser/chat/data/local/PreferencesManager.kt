@@ -14,7 +14,8 @@ private val Context.dataStore by preferencesDataStore(name = "nasser_chat_prefs"
 
 data class AppSettings(
     val userName: String = "ناصر",
-    val userPhone: String = "+218 91 000 0000",
+    val userPhone: String = "",
+    val userUsername: String = "",
     val userAbout: String = "متاح على دردشة ناصر 💜",
     val userAvatarColor: String = "#9333EA",
     val darkMode: Boolean = true,
@@ -30,13 +31,20 @@ data class AppSettings(
     val serverUrl: String = "http://192.168.1.10:3000",
     val authToken: String = "",
     val serverUserId: String = "",
-)
+    /** True once the user has chosen to skip the account screen and use the offline demo mode. */
+    val localModeChosen: Boolean = false,
+) {
+    /** Signed in to a real server account. */
+    val isSignedIn: Boolean get() = serverEnabled && authToken.isNotBlank()
+}
 
 class PreferencesManager(private val context: Context) {
 
     private object Keys {
         val USER_NAME = stringPreferencesKey("user_name")
         val USER_PHONE = stringPreferencesKey("user_phone")
+        val USER_USERNAME = stringPreferencesKey("user_username")
+        val LOCAL_MODE_CHOSEN = booleanPreferencesKey("local_mode_chosen")
         val USER_ABOUT = stringPreferencesKey("user_about")
         val USER_AVATAR_COLOR = stringPreferencesKey("user_avatar_color")
         val DARK_MODE = booleanPreferencesKey("dark_mode")
@@ -57,7 +65,9 @@ class PreferencesManager(private val context: Context) {
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
         AppSettings(
             userName = prefs[Keys.USER_NAME] ?: "ناصر",
-            userPhone = prefs[Keys.USER_PHONE] ?: "+218 91 000 0000",
+            userPhone = prefs[Keys.USER_PHONE] ?: "",
+            userUsername = prefs[Keys.USER_USERNAME] ?: "",
+            localModeChosen = prefs[Keys.LOCAL_MODE_CHOSEN] ?: false,
             userAbout = prefs[Keys.USER_ABOUT] ?: "متاح على دردشة ناصر 💜",
             userAvatarColor = prefs[Keys.USER_AVATAR_COLOR] ?: "#9333EA",
             darkMode = prefs[Keys.DARK_MODE] ?: true,
@@ -85,6 +95,14 @@ class PreferencesManager(private val context: Context) {
             prefs[Keys.USER_PHONE] = phone
             prefs[Keys.USER_AVATAR_COLOR] = avatarColor
         }
+    }
+
+    suspend fun setUsername(username: String) {
+        context.dataStore.edit { it[Keys.USER_USERNAME] = username }
+    }
+
+    suspend fun setLocalModeChosen(chosen: Boolean) {
+        context.dataStore.edit { it[Keys.LOCAL_MODE_CHOSEN] = chosen }
     }
 
     suspend fun setDarkMode(enabled: Boolean) {
